@@ -1,9 +1,4 @@
-"""Configured input refresh, validation and signed audit; no publication authority.
-
-This component owns configuration and accepts only a run selector. Existing
-repositories/auditor own authentication. Returned history remains detached
-data; refreshed registry/coverage proofs are not a release capability.
-"""
+"""Configured release validation, signed audit and fenced publication."""
 import inspect
 from datetime import datetime, timezone, timedelta
 from uuid import uuid4
@@ -28,10 +23,11 @@ from .formal_release_types import (canonical_release_bytes, canonical_validation
     signature_message, verify_release_signature, VALIDATION_DOMAIN)
 from . import formal_release_types as value_module
 from . import formal_release_rendering as render_module
+from . import formal_release_publish as publish_module
 from . import formal_release_recovery as recovery_module
 from . import formal_release_tree as tree_module
 from .formal_release_validation import (
-    _check_candidate_binding, _hold_official_candidate, _hold_official_evidence)
+    _check_candidate_binding, _hold_official_candidate, _hold_official_evidence, _hold_publication_replay)
 from . import formal_release_jobs as jobs_module
 from .formal_release_jobs import _read_job_quiescence
 from .state_store import StateStore
@@ -80,9 +76,18 @@ def _install_inputs():
     history_constants = tuple((name, vars(history_module)[name]) for name in
                               ('ARTIFACT_KINDS', '_TABLES', '_BATCH_TYPES'))
     job_bindings = tuple((name, value) for name, value in vars(jobs_module).items() if callable(value))
-    render_bindings = tuple((module,name,value) for module in (render_module,value_module,recovery_module,tree_module)
+    release_modules = (render_module, value_module, recovery_module, tree_module,
+                       publish_module, publish_module.stage_module)
+    module_bindings = tuple((namespace, name, value)
+        for namespace in (owner, *(vars(module) for module in release_modules))
+        for name, value in namespace.items() if any(value is module for module in release_modules))
+    stage_methods = tuple((cls, name, function)
+        for cls in (publish_module.stage_module._Stage, publish_module.stage_module._OwnedHandle)
+        for name, function in vars(cls).items() if hasattr(function, '__code__'))
+    methods += stage_methods
+    render_bindings = tuple((module,name,value) for module in release_modules
         for name,value in vars(module).items() if callable(value) or name.isupper())
-    functions = (render, canonical_validation_bytes, replay_hold, _hold_official_candidate, read_jobs, input_dependencies, scoring_load, policy_load, valuation_load, check, encode, decode)
+    functions = (_hold_publication_replay, render, canonical_validation_bytes, replay_hold, _hold_official_candidate, read_jobs, input_dependencies, scoring_load, policy_load, valuation_load, check, encode, decode)
     codes = tuple((function, function.__code__) for function in functions if hasattr(function, '__code__'))
     codes += tuple((method, method.__code__) for _, _, method in methods)
     codes += tuple((value, value.__code__) for _, value in job_bindings if hasattr(value, "__code__"))
@@ -105,6 +110,7 @@ def _install_inputs():
                 or transaction_body.__code__ is not transaction_code
                 or any(cell.cell_contents is not body or body.__code__ is not code
                        for cell, body, code in wrapped_bodies)
+                or any(namespace.get(name) is not value for namespace,name,value in module_bindings)
                 or any(vars(module).get(name) is not value for module,name,value in render_bindings)
                 or any(vars(jobs_module).get(name) is not value for name, value in job_bindings)
                 or any(owner.get(name) is not value for name, value in bindings)
@@ -215,6 +221,116 @@ def _install_inputs():
         except RuntimeError as exc:
             raise ValueError('release audit schema rejected: ' + str(exc)) from exc
         interfaces()
+
+    @contextmanager
+    def configured_evidence(self, run_id):
+        config, _, _ = record(self)
+        if type(run_id) is not str or not run_id or run_id.strip() != run_id:
+            raise ValueError('release replay accepts only an exact nonempty run id')
+        initial_jobs = job_snapshot(self)
+        snapshot, scoring, policy, valuation, coverage = self.refresh(run_id)
+        initial_status = config[9].read_bytes()
+        record(self)
+        with _hold_publication_replay(snapshot, run_id=run_id, input_repository=config[1],
+                scoring_registry=scoring, policy_registry=policy,
+                valuation_adapter_registry=valuation, coverage_manifest=coverage,
+                contract_version=config[7]) as (raw, changed, replay_evidence, _, replay_check):
+            if changed:
+                raise ValueError('candidate_changed: replay differs: ' + ', '.join(changed))
+            if job_snapshot(self) != initial_jobs:
+                raise ValueError('candidate_changed: job evidence changed during replay')
+            replay_wire = decode(replay_evidence)
+            coverage_hash = sha256(coverage.canonical_bytes()).hexdigest()
+            if replay_wire['coverage_manifest_hash'] != coverage_hash:
+                raise ValueError('candidate_changed: replay coverage commitment differs')
+            source_commitment = dict(schema='formal-release-configured-sources-v1',
+                replay_source_dependency_hash=replay_wire['source_dependency_hash'],
+                job_evidence_hash=sha256(initial_jobs).hexdigest())
+            evidence = encode(dict(schema='formal-release-configured-evidence-v1',
+                candidate={key:snapshot.header[key] for key in ('run_id','code_version',
+                    'contract_version','input_manifest_hash','result_hash','coverage_manifest_hash',
+                    'registry_manifest_hash','frozen_input_hash','universe_hash')},
+                coverage_manifest_hash=coverage_hash,
+                source_dependency_hash=sha256(encode(source_commitment)).hexdigest(),
+                source_commitment=source_commitment, replay_evidence=replay_wire,
+                job_evidence=decode(initial_jobs)))
+
+            def check_configuration():
+                record(self)
+                if job_snapshot(self) != initial_jobs:
+                    raise ValueError('candidate_changed: job evidence changed during held replay')
+                if config[9].read_bytes() != initial_status:
+                    raise ValueError('candidate_changed: coverage status changed during held replay')
+                current = read_run(config[2], run_id)
+                if current != snapshot:
+                    raise ValueError('candidate_changed: V8 history changed during held replay')
+                record(self)
+
+            final_checked = False
+
+            def check_current(postwrite=False, *, final=False):
+                nonlocal final_checked
+                replay_check(postwrite, final=final)
+                check_configuration()
+                final_checked = final
+
+            try:
+                yield dict(raw), evidence, check_current
+            finally:
+                if not final_checked:
+                    check_configuration()
+
+    @contextmanager
+    def validation(self, run_id, purpose):
+        version = schema_version(self)
+        with configured_evidence(self, run_id) as (raw, evidence_bytes, check_current):
+            record(self)
+            evidence = decode(evidence_bytes)
+            candidate = evidence['candidate']
+            identity = {key:candidate[key] for key in ('contract_version',
+                'input_manifest_hash','result_hash','registry_manifest_hash',
+                'frozen_input_hash','universe_hash')}
+            package = render(raw, candidate_identity=identity)
+            record(self)
+            if schema_version(self) != version:
+                raise ValueError('candidate_changed: release schema changed')
+            manifest = decode(package['release_manifest.json'])
+            sources = evidence['replay_evidence']['sources']
+            batches = sources['computation']
+            references = dict(
+                candidate_identity=(candidate['input_manifest_hash'],candidate['result_hash']),
+                official_registry=(sha256(encode(sources['registry'])).hexdigest(),),
+                workspace_identity=(sha256(encode(dict(code_version=candidate['code_version'],schema_version=version))).hexdigest(),
+                                    evidence['coverage_manifest_hash']),
+                frozen_universe=(candidate['frozen_input_hash'],candidate['universe_hash']),
+                official_coverage=(evidence['coverage_manifest_hash'],),
+                source_identity_temporal=(evidence['source_dependency_hash'],),
+                replay_equivalence=tuple(batches[name] for name in sorted(batches)),
+                classification_complete=(batches['eligibility_batch'],),
+                score_formula=(batches['score_input_batch'],batches['scorecard_batch']),
+                pool_selection=(batches['pool_selection_batch'],),
+                job_quiescence=(evidence['source_commitment']['job_evidence_hash'],),
+                artifact_renderability=(sha256(package['release_manifest.json']).hexdigest(),))
+            # Reaching here requires the genuine configured refresh, producer
+            # replay, strict classifications/jobs, and bound renderer above.
+            # Merely supplying a similarly shaped evidence dict cannot enter.
+            gates = tuple(ValidationGate(name,True,(),tuple(dict.fromkeys(references[name])))
+                          for name in gate_names)
+            payload = ReleaseValidationPayload(run_id=candidate['run_id'],
+                release_identity_hash=manifest['release_identity_hash'],
+                input_manifest_hash=candidate['input_manifest_hash'],result_hash=candidate['result_hash'],
+                coverage_manifest_hash=evidence['coverage_manifest_hash'],
+                source_dependency_hash=evidence['source_dependency_hash'],
+                registry_manifest_hash=candidate['registry_manifest_hash'],
+                frozen_input_hash=candidate['frozen_input_hash'],universe_hash=candidate['universe_hash'],
+                code_version=candidate['code_version'],contract_version=candidate['contract_version'],
+                schema_version=version,purpose=purpose,gates=gates)
+            canonical_validation_bytes(payload)
+            record(self)
+            yield payload, package, check_current
+
+    def live(self, run_id):
+        return validation(self, run_id, 'publish')
 
     class Sealed(type):
         def __setattr__(cls, name, value):
@@ -335,50 +451,8 @@ def _install_inputs():
 
         @contextmanager
         def hold_evidence(self, run_id):
-            """Configured evidence channel; detached computation and diagnostic bytes only.
-
-            This is not the complete 12-gate validator or publication permission.
-            Only a future trusted publisher can act under live pre-write checks.
-            """
-            config, _, _ = record(self)
-            if type(run_id) is not str or not run_id or run_id.strip() != run_id:
-                raise ValueError('release replay accepts only an exact nonempty run id')
-            initial_jobs = job_snapshot(self)
-            snapshot, scoring, policy, valuation, coverage = self.refresh(run_id)
-            record(self)
-            with replay_hold(snapshot, run_id=run_id, input_repository=config[1],
-                    scoring_registry=scoring, policy_registry=policy,
-                    valuation_adapter_registry=valuation, coverage_manifest=coverage,
-                    contract_version=config[7]) as (raw, changed, replay_evidence):
-                if changed:
-                    raise ValueError('candidate_changed: replay differs: ' + ', '.join(changed))
-                if job_snapshot(self) != initial_jobs:
-                    raise ValueError('candidate_changed: job evidence changed during replay')
-                replay_wire = decode(replay_evidence)
-                coverage_hash = sha256(coverage.canonical_bytes()).hexdigest()
-                if replay_wire['coverage_manifest_hash'] != coverage_hash:
-                    raise ValueError('candidate_changed: replay coverage commitment differs')
-                source_commitment = dict(schema='formal-release-configured-sources-v1',
-                    replay_source_dependency_hash=replay_wire['source_dependency_hash'],
-                    job_evidence_hash=sha256(initial_jobs).hexdigest())
-                evidence = encode(dict(schema='formal-release-configured-evidence-v1',
-                    candidate={key:snapshot.header[key] for key in ('run_id','code_version',
-                        'contract_version','input_manifest_hash','result_hash','coverage_manifest_hash',
-                        'registry_manifest_hash','frozen_input_hash','universe_hash')},
-                    coverage_manifest_hash=coverage_hash,
-                    source_dependency_hash=sha256(encode(source_commitment)).hexdigest(),
-                    source_commitment=source_commitment, replay_evidence=replay_wire,
-                    job_evidence=decode(initial_jobs)))
-                try:
-                    yield dict(raw), evidence
-                finally:
-                    record(self)
-                    if job_snapshot(self) != initial_jobs:
-                        raise ValueError('candidate_changed: job evidence changed during held replay')
-                    current = read_run(config[2], run_id)
-                    if current is None or current.header != snapshot.header or current.artifacts != snapshot.artifacts:
-                        raise ValueError('candidate_changed: V8 history changed during held replay')
-                    record(self)
+            with configured_evidence(self, run_id) as (raw, evidence, _):
+                yield raw, evidence
 
         @contextmanager
         def hold_replay(self, run_id):
@@ -387,59 +461,20 @@ def _install_inputs():
                 yield raw, encode(decode(evidence)['job_evidence'])
 
         def validate(self, run_id):
-            """Run all checks for an unsigned audit result; never return live authority.
+            """Return the detached audit payload after all retained checks finish."""
+            with validation(self, run_id, 'audit') as (payload, _, _):
+                return payload
 
-            Only this configured path assembles successful diagnostics. A failure
-            raises before a result is returned; no signing or persistence occurs.
-            """
-            version = schema_version(self)
-            with self.hold_evidence(run_id) as (raw, evidence_bytes):
-                record(self)
-                evidence = decode(evidence_bytes)
-                candidate = evidence['candidate']
-                identity = {key:candidate[key] for key in ('contract_version',
-                    'input_manifest_hash','result_hash','registry_manifest_hash',
-                    'frozen_input_hash','universe_hash')}
-                package = render(raw, candidate_identity=identity)
-                record(self)
-                if schema_version(self) != version:
-                    raise ValueError('candidate_changed: release schema changed')
-                manifest = decode(package['release_manifest.json'])
-                sources = evidence['replay_evidence']['sources']
-                batches = sources['computation']
-                references = dict(
-                    candidate_identity=(candidate['input_manifest_hash'],candidate['result_hash']),
-                    official_registry=(sha256(encode(sources['registry'])).hexdigest(),),
-                    workspace_identity=(sha256(encode(dict(code_version=candidate['code_version'],schema_version=version))).hexdigest(),
-                                        evidence['coverage_manifest_hash']),
-                    frozen_universe=(candidate['frozen_input_hash'],candidate['universe_hash']),
-                    official_coverage=(evidence['coverage_manifest_hash'],),
-                    source_identity_temporal=(evidence['source_dependency_hash'],),
-                    replay_equivalence=tuple(batches[name] for name in sorted(batches)),
-                    classification_complete=(batches['eligibility_batch'],),
-                    score_formula=(batches['score_input_batch'],batches['scorecard_batch']),
-                    pool_selection=(batches['pool_selection_batch'],),
-                    job_quiescence=(evidence['source_commitment']['job_evidence_hash'],),
-                    artifact_renderability=(sha256(package['release_manifest.json']).hexdigest(),))
-                # Reaching here requires the genuine configured refresh, producer
-                # replay, strict classifications/jobs, and bound renderer above.
-                # Merely supplying a similarly shaped evidence dict cannot enter.
-                gates = tuple(ValidationGate(name,True,(),tuple(dict.fromkeys(references[name])))
-                              for name in gate_names)
-                payload = ReleaseValidationPayload(run_id=candidate['run_id'],
-                    release_identity_hash=manifest['release_identity_hash'],
-                    input_manifest_hash=candidate['input_manifest_hash'],result_hash=candidate['result_hash'],
-                    coverage_manifest_hash=evidence['coverage_manifest_hash'],
-                    source_dependency_hash=evidence['source_dependency_hash'],
-                    registry_manifest_hash=candidate['registry_manifest_hash'],
-                    frozen_input_hash=candidate['frozen_input_hash'],universe_hash=candidate['universe_hash'],
-                    code_version=candidate['code_version'],contract_version=candidate['contract_version'],
-                    schema_version=version,purpose='audit',gates=gates)
-                canonical_validation_bytes(payload)
-                record(self)
-            # The context has rechecked and closed. This DTO cannot authorize a
-            # later write and is deliberately not signed or treated as a lease.
-            return payload
+        def publish(self, run_id):
+            """Publish the configured candidate under retained live validation."""
+            config, _, _ = record(self)
+            signing, root = configurations[id(self)][3:]
+            if signing is None or root is None:
+                raise ValueError('publication requires fixed signing configuration and release root')
+            if type(run_id) is not str or not run_id or run_id.strip() != run_id:
+                raise ValueError('publication requires exact run id')
+            return publish_module._publish(self, run_id, config, root, signing, live,
+                                           audit_schema, record, transaction_wrapper)
 
         def audit(self, run_id):
             """Persist a freshly produced signed audit; return only its content hash.
@@ -602,12 +637,14 @@ def _install_inputs():
         def __reduce_ex__(self, protocol):
             raise TypeError('release input configuration cannot be reconstructed')
 
+    codes += tuple((function, function.__code__) for function in (configured_evidence, validation, live))
     refresh_type = _ReleaseInputRefresh
     own_members = tuple(vars(refresh_type).items())
     own_codes = tuple((function, function.__code__) for _, function in own_members
                       if hasattr(function, '__code__'))
     wrapped_bodies = []
-    for wrapper in (replay_hold, _hold_official_candidate, refresh_type.hold_evidence, refresh_type.hold_replay):
+    for wrapper in (publish_module._attempt_cleanup, publish_module.stage_module._stage,
+                    configured_evidence, validation, _hold_publication_replay, replay_hold, _hold_official_candidate, refresh_type.hold_evidence, refresh_type.hold_replay):
         cell = wrapper.__closure__[wrapper.__code__.co_freevars.index('func')]
         body = cell.cell_contents
         wrapped_bodies.append((cell, body, body.__code__))

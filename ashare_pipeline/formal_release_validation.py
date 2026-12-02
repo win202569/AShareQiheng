@@ -1,10 +1,4 @@
-"""Release validation comparisons; no live validator or capability yet.
-
-These private helpers operate on detached data only. The future configured
-validator must obtain history through the trusted V8 reader, reload official
-sources, replay genuine producers and recheck all live gates. Passing these
-comparisons is neither authentication nor permission to publish.
-"""
+"""Replay historical candidates and retain genuine sources across live checks."""
 import re
 from hashlib import sha256
 from .formal_release_types import canonical_release_bytes
@@ -13,7 +7,7 @@ import inspect
 from pathlib import Path
 from types import MethodType
 
-from .formal_final_repository import FormalFinalRunSnapshot
+from .formal_final_repository import FormalFinalRunSnapshot, _coverage_postwrite_gate
 from .formal_final_score_inputs import (
     FormalFinalScoreInputRepository, PolicyAdjustedScoreInputBatch, _prepare_final_inputs,
 )
@@ -151,7 +145,7 @@ def _install_official_replay():
     evidence_bytes = _canonical_replay_evidence
     owner = globals()
     bindings = tuple((name, owner[name]) for name in (
-        'FormalFinalRunSnapshot', 'FormalFinalScoreInputRepository',
+        'FormalFinalRunSnapshot', '_coverage_postwrite_gate', 'FormalFinalScoreInputRepository',
         'PolicyAdjustedScoreInputBatch', 'FinalScoreCardBatch', 'FormalEligibilityBatch',
         'PoolSelectionBatch', 'FormalScoringRegistry', 'FormalPolicyRegistry',
         'FormalValuationAdapterRegistry', 'VerifiedCoverageManifest',
@@ -166,7 +160,7 @@ def _install_official_replay():
                                    'to_dict', 'canonical_bytes')),
         (StateStore, ('get_verified_formal_frozen_universe',)),
     ) for name in names)
-    functions = (build_inputs, build_scores, build_eligibility, build_pools,
+    functions = (_coverage_postwrite_gate, build_inputs, build_scores, build_eligibility, build_pools,
                  evidence_bytes, canonical_release_bytes, check, compare, record, dependencies, verify_sources, registry_snapshot)
     codes = tuple((function, function.__code__) for function in functions) + tuple(
         (method, method.__code__) for _, _, method in methods)
@@ -181,7 +175,7 @@ def _install_official_replay():
             raise ValueError('official replay producer authority changed')
 
     @contextmanager
-    def hold_live_evidence(snapshot, *, run_id, input_repository, scoring_registry,
+    def hold_publication_replay(snapshot, *, run_id, input_repository, scoring_registry,
                policy_registry, valuation_adapter_registry, coverage_manifest,
                contract_version='formal-final-v1'):
         """Hold source protection around replay and the caller; yield bytes and diff.
@@ -251,6 +245,9 @@ def _install_official_replay():
             raw = dict(zip(_COMPUTATION_KINDS,
                            (batch.canonical_bytes() for batch in batches), strict=True))
             changed = compare(snapshot, raw)
+            postwrite_started = False
+            final_checked = False
+
             def recheck():
                 interfaces()
                 dependencies(input_repository)
@@ -266,8 +263,11 @@ def _install_official_replay():
                     batch.require_verified()
                     if batch.canonical_bytes() != raw[name]:
                         raise ValueError('candidate_changed: official replay batch changed')
+                if postwrite_started:
+                    _coverage_postwrite_gate(coverage_manifest, 'official_candidate')
+                else:
+                    coverage_manifest.require_official_ready()
                 checkpoint.recheck()
-                coverage_manifest.require_official_ready()
             recheck()
             fresh_coverage_bytes = coverage_manifest.canonical_bytes()
             evidence = evidence_bytes(source_bytes=source_bytes, registry_bytes=registry_bytes,
@@ -277,14 +277,25 @@ def _install_official_replay():
                 if coverage_manifest.canonical_bytes() != fresh_coverage_bytes:
                     raise ValueError('candidate_changed: fresh coverage commitment changed')
 
+            def check_publication(postwrite=False, *, final=False):
+                nonlocal postwrite_started, final_checked
+                if type(postwrite) is not bool or type(final) is not bool or (final and not postwrite):
+                    raise ValueError('invalid live publication check')
+                postwrite_started = postwrite_started or postwrite
+                recheck_live(token, run_id=run_id, input_repository=input_repository)
+                final_checked = final
+
             token = token_type()
             active_scopes[id(token)] = (token, run_id, input_repository, get_ident(), recheck_current)
             try:
                 # Opaque identity permits only a current source recheck, never a write.
-                yield dict(raw), changed, evidence, token
+                yield dict(raw), changed, evidence, token, check_publication
             finally:
                 active_scopes.pop(id(token), None)
-                recheck_current()
+                # Publication performs its final check under the writer fence.
+                # The surrounding checkpoint still holds the provider lock through commit.
+                if not final_checked:
+                    recheck_current()
 
     def recheck_live(token, *, run_id, input_repository):
         try:
@@ -302,6 +313,16 @@ def _install_official_replay():
         except BaseException:
             active_scopes.pop(id(token), None)
             raise
+
+    @contextmanager
+    def hold_live_evidence(snapshot, *, run_id, input_repository, scoring_registry,
+                      policy_registry, valuation_adapter_registry, coverage_manifest,
+                      contract_version='formal-final-v1'):
+        with hold_publication_replay(snapshot, run_id=run_id, input_repository=input_repository,
+                scoring_registry=scoring_registry, policy_registry=policy_registry,
+                valuation_adapter_registry=valuation_adapter_registry,
+                coverage_manifest=coverage_manifest, contract_version=contract_version) as result:
+            yield result[:4]
 
     @contextmanager
     def hold_evidence(snapshot, *, run_id, input_repository, scoring_registry,
@@ -333,19 +354,19 @@ def _install_official_replay():
             return result
 
     live_bindings = tuple(zip(('_replay_official_candidate', '_hold_official_candidate',
-        '_hold_official_evidence', '_hold_official_live_evidence', '_recheck_official_live_evidence'),
-        (replay, hold, hold_evidence, hold_live_evidence, recheck_live), strict=True))
+        '_hold_official_evidence', '_hold_official_live_evidence', '_recheck_official_live_evidence', '_hold_publication_replay'),
+        (replay, hold, hold_evidence, hold_live_evidence, recheck_live, hold_publication_replay), strict=True))
     live_cells = tuple((function.__closure__[function.__code__.co_freevars.index('func')],
                         inspect.getclosurevars(function).nonlocals['func'])
-                       for function in (hold, hold_evidence, hold_live_evidence))
+                       for function in (hold, hold_evidence, hold_live_evidence, hold_publication_replay))
     live_codes = tuple((function, function.__code__)
-        for function in (replay, hold, hold_evidence, hold_live_evidence, recheck_live,
+        for function in (replay, hold, hold_evidence, hold_live_evidence, recheck_live, hold_publication_replay,
                          *(body for _, body in live_cells)))
-    return replay, hold, hold_evidence, hold_live_evidence, recheck_live
+    return replay, hold, hold_evidence, hold_live_evidence, recheck_live, hold_publication_replay
 
 
 (_replay_official_candidate, _hold_official_candidate, _hold_official_evidence,
- _hold_official_live_evidence, _recheck_official_live_evidence) = _install_official_replay()
+ _hold_official_live_evidence, _recheck_official_live_evidence, _hold_publication_replay) = _install_official_replay()
 del _install_official_replay
 
 __all__ = []

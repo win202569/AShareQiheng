@@ -54,6 +54,10 @@ def _verify_release_tree(path, preparation):
     root = Path(path)
     if not root.is_absolute() or root.as_posix() != preparation.target_path:
         raise ValueError('release tree target differs from preparation')
+    return _verify_tree_bytes(root, preparation)
+
+
+def _verify_tree_bytes(root, preparation):
     files = {item.path: (item.sha256, item.byte_size) for item in preparation.files}
     files['release_manifest.json'] = (preparation.manifest_sha256, preparation.manifest_byte_size)
     directories = {parent.as_posix() for name in files
